@@ -1,0 +1,239 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ProfileGuard: fake account awareness agent</title>
+<style>
+:root{--bg:#eef2f7;--panel:#fff;--ink:#14213d;--mute:#5b667a;--line:#d5dce8;--blue:#2447d6;--low:#137a4b;--mid:#a86400;--high:#c22a3a;color-scheme:light}
+@media (prefers-color-scheme:dark){:root{--bg:#0f1626;--panel:#182238;--ink:#e8edf7;--mute:#a3aec4;--line:#2c3955;--blue:#7d97ff;--low:#4cc98a;--mid:#f0ad45;--high:#ff7885;color-scheme:dark}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.5 "Segoe UI",system-ui,sans-serif}
+main{max-width:980px;margin:auto;padding:24px 16px}
+h1{margin:0;font-size:1.8rem}
+h2{margin:0 0 12px;font-size:1.05rem}
+p{margin:6px 0}
+.mute{color:var(--mute)}
+.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(300px,1fr));gap:16px;margin-top:18px;align-items:start}
+section{background:var(--panel);border:1px solid var(--line);border-radius:10px;padding:18px}
+label{display:block;margin-bottom:10px;font-size:.9rem}
+input,textarea,select{width:100%;margin-top:3px;padding:8px;border:1px solid var(--line);border-radius:6px;background:var(--panel);color:var(--ink);font:inherit}
+.two{display:grid;grid-template-columns:1fr 1fr;gap:10px}
+button{padding:9px 14px;border:1px solid var(--blue);border-radius:6px;background:var(--blue);color:var(--panel);font:inherit;cursor:pointer}
+button.alt{background:transparent;color:var(--blue)}
+.row{display:flex;gap:8px;flex-wrap:wrap}
+#trace{padding-left:18px;margin:0 0 12px}
+.score{font-size:2.6rem;font-weight:700;line-height:1.1}
+.meter{height:10px;background:var(--line);border-radius:5px;overflow:hidden;margin:8px 0}
+.meter div{height:100%;width:0;transition:width .5s}
+#chat{height:220px;overflow-y:auto;border:1px solid var(--line);border-radius:6px;padding:10px;margin-bottom:8px}
+.msg{margin:6px 0;padding:8px 10px;border-radius:8px;background:var(--bg);white-space:pre-line}
+.msg.me{margin-left:40px;border:1px solid var(--blue)}
+</style>
+</head>
+<body>
+<main>
+  <h1>ProfileGuard</h1>
+  <p class="mute">An awareness agent that checks a social media profile for warning signs. Your data stays in this browser.</p>
+
+  <div class="grid">
+    <section>
+      <h2>Profile details</h2>
+      <label>Username<input id="user" placeholder="e.g. priya_offers84739"></label>
+      <div class="two">
+        <label>Followers<input id="followers" type="number" min="0"></label>
+        <label>Following<input id="following" type="number" min="0"></label>
+        <label>Posts<input id="posts" type="number" min="0"></label>
+        <label>Account age (days)<input id="age" type="number" min="0"></label>
+        <label>Profile photo<select id="photo"><option value="">Not sure</option><option value="yes">Has photo</option><option value="no">No photo</option></select></label>
+        <label>Verified badge<select id="verified"><option value="no">No</option><option value="yes">Yes</option></select></label>
+      </div>
+      <label>Bio or message they sent you<textarea id="text" rows="3"></textarea></label>
+      <div class="row">
+        <button id="run">Check profile</button>
+        <button class="alt" id="fake">Try a risky sample</button>
+        <button class="alt" id="real">Try a normal sample</button>
+        <button class="alt" id="clear">Clear</button>
+      </div>
+    </section>
+
+    <section aria-live="polite">
+      <h2>Agent report</h2>
+      <ol id="trace" class="mute"></ol>
+      <div id="result"><p class="mute">Fill in what you know, then select Check profile.</p></div>
+    </section>
+  </div>
+
+  <section style="margin-top:16px">
+    <h2>Ask the agent</h2>
+    <div id="chat" aria-live="polite"></div>
+    <div class="row" style="flex-wrap:nowrap">
+      <input id="ask" placeholder="Ask: why this score? what should I do?" aria-label="Your question">
+      <button id="send">Send</button>
+    </div>
+  </section>
+</main>
+
+<script>
+const $ = id => document.getElementById(id);
+let last = null;   // latest report, used by the chat
+let timers = [];   // pending analysis steps
+
+const num = id => $(id).value === "" ? null : Number($(id).value);
+
+// Tool 1: account activity
+function checkActivity(d, add) {
+  if (d.age !== null) {
+    if (d.age < 30) add(20, "The account is less than 30 days old.");
+    else if (d.age < 180) add(10, "The account is less than 6 months old.");
+  }
+  if (d.followers !== null && d.following !== null && d.following > 500 && d.followers < d.following * 0.1)
+    add(20, "It follows many accounts but very few follow it back.");
+  if (d.posts !== null && d.posts < 3) add(12, "It has almost no posts.");
+}
+
+// Tool 2: identity
+function checkIdentity(d, add) {
+  if (d.photo === "no") add(15, "There is no profile photo.");
+  if ((d.user.match(/\d/g) || []).length >= 4) add(12, "The username contains many digits.");
+  if (/official|support|help ?desk|customer.?care/i.test(d.user) && !d.verified)
+    add(15, "The name claims to be official or support but has no badge.");
+}
+
+// Tool 3: text scan
+const PATTERNS = [
+  [/\b(otp|password|pin|cvv|kyc)\b/i, 30, "The text mentions sensitive details such as OTP, password or KYC."],
+  [/\b(crypto|bitcoin|invest\w*|guaranteed|double your)\b/i, 20, "The text pushes investment or easy returns."],
+  [/\b(giveaway|prize|lottery|you('ve| have)? won|gift card|free)\b/i, 15, "The text offers prizes or free items."],
+  [/\b(urgent|immediately|act now|send money|work from home|dm me)\b/i, 15, "The text uses pressure or common bait phrases."],
+  [/(bit\.ly|tinyurl|t\.me\/|wa\.me\/|click (this|the) link)/i, 15, "The text sends you to a shortened or off-platform link."]
+];
+function checkText(d, add) {
+  PATTERNS.forEach(([re, pts, why]) => { if (re.test(d.text)) add(pts, why); });
+}
+
+// Agent: run the tools, then decide
+function analyse(d) {
+  const reasons = [];
+  let score = 0;
+  const add = (pts, why) => { score += pts; reasons.push({ pts, why }); };
+  checkActivity(d, add);
+  checkIdentity(d, add);
+  checkText(d, add);
+  if (d.verified) { score -= 30; reasons.push({ pts: -30, why: "It has a verified badge." }); }
+  score = Math.max(0, Math.min(100, score));
+  const known = [d.user, d.followers, d.following, d.posts, d.age, d.photo, d.text]
+    .filter(v => v !== null && v !== "").length;
+  const level = score >= 60 ? "high" : score >= 30 ? "mid" : "low";
+  return { score, level, reasons, known };
+}
+
+const LABEL = { low: "Few warning signs", mid: "Suspicious", high: "Likely fake or scam" };
+const ADVICE = {
+  low: "Stay careful. A low score does not prove the account is genuine.",
+  mid: "Do not share personal details. Confirm the person through another channel.",
+  high: "Do not reply, click links or send money. Block and report the account."
+};
+
+function el(tag, text, cls) {
+  const e = document.createElement(tag);
+  e.textContent = text;
+  if (cls) e.className = cls;
+  return e;
+}
+
+function showReport(r) {
+  const box = $("result");
+  box.textContent = "";
+  const score = el("div", r.score + "/100", "score");
+  score.style.color = `var(--${r.level})`;
+  const meter = el("div", "", "meter");
+  const fill = el("div", "");
+  fill.style.background = `var(--${r.level})`;
+  meter.append(fill);
+  const list = document.createElement("ul");
+  r.reasons.forEach(x => list.append(el("li", `${x.why} (${x.pts > 0 ? "+" : ""}${x.pts})`)));
+  if (!r.reasons.length) list.append(el("li", "No warning signs found in the details given."));
+  box.append(score, el("strong", LABEL[r.level]), meter, list, el("p", ADVICE[r.level]));
+  if (r.known < 4) box.append(el("p", "Limited information: add more details for a better check.", "mute"));
+  setTimeout(() => fill.style.width = r.score + "%", 30);
+}
+
+function readForm() {
+  return {
+    user: $("user").value.trim(), followers: num("followers"), following: num("following"),
+    posts: num("posts"), age: num("age"), photo: $("photo").value,
+    verified: $("verified").value === "yes", text: $("text").value.trim()
+  };
+}
+
+function stop() { timers.forEach(clearTimeout); timers = []; }
+
+function run() {
+  stop();
+  last = null;
+  const d = readForm();
+  $("trace").textContent = "";
+  if (!d.user && !d.text && d.followers === null && d.age === null && d.posts === null) {
+    $("result").textContent = "Enter at least a username, a message or some account numbers.";
+    return;
+  }
+  $("result").textContent = "Checking...";
+  const steps = ["Checking account activity", "Checking identity signals", "Scanning bio and message", "Deciding risk level"];
+  steps.forEach((s, i) => timers.push(setTimeout(() => $("trace").append(el("li", s)), i * 350)));
+  timers.push(setTimeout(() => {
+    last = analyse(d);
+    showReport(last);
+    say(`I checked this profile: ${LABEL[last.level]} (${last.score}/100). Ask me why, or what to do next.`);
+  }, steps.length * 350));
+}
+
+function say(text, me) {
+  $("chat").append(el("div", text, me ? "msg me" : "msg"));
+  $("chat").scrollTop = $("chat").scrollHeight;
+}
+
+function reply(q) {
+  if (/otp|password|kyc/i.test(q)) return "Never share an OTP, password or PIN with anyone, even if they claim to be from your bank.";
+  if (/report|complain|cyber|lost|money|scam/i.test(q)) return "Use the Report option on the profile. In India, call 1930 for online financial fraud (as soon as possible) or file at cybercrime.gov.in. Keep screenshots.";
+  if (/protect|safe|tip|avoid|spot|identify/i.test(q)) return "Turn on two-factor authentication.\nKeep your friend list private.\nReverse-search suspicious photos.\nVerify money requests by calling the person.";
+  if (/why|reason|score|explain/i.test(q)) {
+    if (!last) return "Check a profile first, then I can explain its score.";
+    return last.reasons.length ? last.reasons.map(x => "• " + x.why).join("\n") : "I found no warning signs in what you entered.";
+  }
+  if (/what|do|next|should/i.test(q)) return last ? ADVICE[last.level] : "Check a profile first, or ask me how to stay safe.";
+  return "I can explain a score, suggest next steps, give safety tips or tell you how to report a fake account.";
+}
+
+function send() {
+  const q = $("ask").value.trim();
+  if (!q) return;
+  say(q, true);
+  $("ask").value = "";
+  say(reply(q));
+}
+
+function fillForm(v) {
+  Object.entries(v).forEach(([k, val]) => $(k).value = val);
+  run();
+}
+
+$("run").onclick = run;
+$("send").onclick = send;
+$("ask").onkeydown = e => { if (e.key === "Enter") send(); };
+$("fake").onclick = () => fillForm({ user: "support_help90871", followers: 12, following: 1900, posts: 1, age: 9, photo: "no", verified: "no", text: "URGENT: your KYC expires today. Click this link and share the OTP." });
+$("real").onclick = () => fillForm({ user: "arun.kumar", followers: 420, following: 380, posts: 96, age: 1400, photo: "yes", verified: "no", text: "Photography and weekend cycling." });
+$("clear").onclick = () => {
+  stop();
+  last = null;
+  ["user", "followers", "following", "posts", "age", "photo", "text"].forEach(id => $(id).value = "");
+  $("verified").value = "no";
+  $("trace").textContent = "";
+  $("chat").textContent = "";
+  $("result").textContent = "Fill in what you know, then select Check profile.";
+  say("Hi. Check a profile above, or ask me how to stay safe online.");
+};
+say("Hi. Check a profile above, or ask me how to stay safe online.");
+</script>
+</body>
+</html>
